@@ -1,6 +1,6 @@
 {
   "name": "@roam-agent/roam-ui-fly",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Roam/Pi package: an in-agent tool that builds HTML prototypes, slide decks and narrated HTML videos with locally generated TTS audio, in any language.",
   "keywords": [
     "pi-package",
