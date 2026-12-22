@@ -10,9 +10,9 @@ text-to-speech engine. No CLI, no server, no external API keys.
 ## Install
 
 ```bash
-pi install ./roam-ui-fly        # local package
+pi install ./roam-ui-fly           # local package (directory name)
 # or, once published:
-pi install npm:roam-ui-fly
+pi install npm:@roam-agent/roam-ui-fly
 ```
 
 ## The `prototype` tool

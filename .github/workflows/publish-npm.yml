@@ -1,6 +1,6 @@
 name: Release
 
-# Manual release of roam-ui-fly to npm.
+# Manual release of @roam-agent/roam-ui-fly to npm.
 #
 # Nothing here creates a git tag or a GitHub release. The commit that produced
 # the published tarball is `SOURCE_REF` (reported in the run summary and the
@@ -83,7 +83,7 @@ jobs:
           write() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
 
           PACKAGE_NAME="$(node -p 'require("./package.json").name')"
-          [ "$PACKAGE_NAME" = "roam-ui-fly" ] || { echo "::error::unexpected package name $PACKAGE_NAME"; exit 1; }
+          [ "$PACKAGE_NAME" = "@roam-agent/roam-ui-fly" ] || { echo "::error::unexpected package name $PACKAGE_NAME"; exit 1; }
 
           # The registry is the source of truth for whether a version is taken: a
           # published version can never be reused, so roll the patch field forward
@@ -203,6 +203,8 @@ jobs:
       - name: Verify package version
         run: |
           set -euo pipefail
+          PACKAGE_NAME="$(node -p 'require("./package.json").name')"
+          echo "PACKAGE_NAME=$PACKAGE_NAME" >> "$GITHUB_ENV"
           VERSION="$VERSION" node -e 'const version = process.env.VERSION; const pkg = require("./package.json"); if (pkg.version !== version) { throw new Error(`package.json version ${pkg.version} does not match the release version ${version}`); }'
 
       - name: Run checks
@@ -249,13 +251,13 @@ jobs:
         run: |
           set -euo pipefail
           error_file="$(mktemp)"
-          if npm view "roam-ui-fly@${VERSION}" version --prefer-online >/dev/null 2>"$error_file"; then
+          if npm view "${PACKAGE_NAME}@${VERSION}" version --prefer-online >/dev/null 2>"$error_file"; then
             echo "::error::npm version $VERSION already exists."
             exit 1
           fi
           if ! grep -qE 'E404|404 Not Found' "$error_file"; then
             cat "$error_file" >&2
-            echo "::error::could not confirm whether roam-ui-fly@${VERSION} is published; refusing to release blind."
+            echo "::error::could not confirm whether ${PACKAGE_NAME}@${VERSION} is published; refusing to release blind."
             exit 1
           fi
 
@@ -312,8 +314,11 @@ jobs:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          TARBALL="dist/roam-ui-fly-${VERSION}.tgz"
-          [ -f "$TARBALL" ] || { echo "::error::tarball $TARBALL missing"; ls -la dist; exit 1; }
+          PACKAGE_NAME="$(node -p 'require("./package.json").name')"
+          # Scoped tarballs are named e.g. roam-agent-roam-ui-fly-0.1.0.tgz; glob
+          # instead of reconstructing the mangling rule.
+          TARBALL="$(ls dist/*.tgz | head -n1)"
+          [ -f "$TARBALL" ] || { echo "::error::no tarball in dist"; ls -la dist; exit 1; }
 
           MANIFEST_VERSION="$(node -p "require('./package.json').version")"
           if [ "$MANIFEST_VERSION" != "$VERSION" ]; then
@@ -321,16 +326,16 @@ jobs:
             exit 1
           fi
           # Another run may have published this version while this one was queued.
-          if npm view "roam-ui-fly@${VERSION}" version --prefer-online >/dev/null 2>&1; then
-            echo "::notice::roam-ui-fly@${VERSION} is already on the registry; publishing nothing."
+          if npm view "${PACKAGE_NAME}@${VERSION}" version --prefer-online >/dev/null 2>&1; then
+            echo "::notice::${PACKAGE_NAME}@${VERSION} is already on the registry; publishing nothing."
             exit 0
           fi
           if [ -n "${NPM_TOKEN:-}" ]; then
             export NODE_AUTH_TOKEN="$NPM_TOKEN"
             printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$HOME/.npmrc"
-            echo "publishing roam-ui-fly@$VERSION with the NPM_TOKEN secret"
+            echo "publishing ${PACKAGE_NAME}@$VERSION with the NPM_TOKEN secret"
           else
-            echo "publishing roam-ui-fly@$VERSION from $TARBALL through npm Trusted Publishing (OIDC) as ${GITHUB_WORKFLOW_REF}"
+            echo "publishing ${PACKAGE_NAME}@$VERSION from $TARBALL through npm Trusted Publishing (OIDC) as ${GITHUB_WORKFLOW_REF}"
           fi
           # OIDC publishes are attested automatically; pass the flag anyway so the
           # provenance requirement stays explicit.
@@ -340,13 +345,14 @@ jobs:
         run: |
           # The publish already succeeded; a fresh version becomes readable only
           # after its packument propagates, so a slow index is a warning.
+          PACKAGE_NAME="$(node -p 'require("./package.json").name')"
           for wait in 5 10 15 20 30 30 30 45; do
-            if npm view "roam-ui-fly@$VERSION" version --prefer-online; then
+            if npm view "${PACKAGE_NAME}@$VERSION" version --prefer-online; then
               exit 0
             fi
             sleep "$wait"
           done
-          echo "::warning::roam-ui-fly@$VERSION is published but reads still return not-found; registry propagation lags."
+          echo "::warning::${PACKAGE_NAME}@$VERSION is published but reads still return not-found; registry propagation lags."
 
   notify:
     name: Notify ntfy
@@ -384,6 +390,7 @@ jobs:
             exit 0
           fi
 
+          PACKAGE_NAME="$(node -p 'require("./package.json").name')"
           VERSION="${VERSION:-unset}"
           LABEL="v${VERSION}"
 
@@ -395,20 +402,20 @@ jobs:
           done
 
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          NPM_URL="https://www.npmjs.com/package/roam-ui-fly/v/${VERSION}"
+          NPM_URL="https://www.npmjs.com/package/${PACKAGE_NAME}/v/${VERSION}"
 
           if [ "$outcome" = failure ]; then
-            title="roam-ui-fly ${LABEL} failed"
+            title="${PACKAGE_NAME} ${LABEL} failed"
             tags=rotating_light
             priority=high
           else
-            title="roam-ui-fly ${LABEL} released"
+            title="${PACKAGE_NAME} ${LABEL} released"
             tags=white_check_mark
             priority=default
           fi
 
           body="$(printf '%s\n' \
-            "package: roam-ui-fly@${VERSION}" \
+            "package: ${PACKAGE_NAME}@${VERSION}" \
             "commit: ${SOURCE_REF} | bump: ${BUMP_MODE}" \
             "bump: ${BUMP_RESULT} | validate: ${VALIDATE_RESULT} | publish: ${PUBLISH_RESULT}" \
             "npm: ${NPM_URL}" \

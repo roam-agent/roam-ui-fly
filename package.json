@@ -1,5 +1,5 @@
 {
-  "name": "roam-ui-fly",
+  "name": "@roam-agent/roam-ui-fly",
   "version": "0.1.0",
   "description": "Roam/Pi package: an in-agent tool that builds HTML prototypes, slide decks and narrated HTML videos with locally generated TTS audio, in any language.",
   "keywords": [
@@ -18,11 +18,11 @@
   "author": "Bing Tong",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sherocktong/roam-ui-fly.git"
+    "url": "git+https://github.com/roam-agent/roam-ui-fly.git"
   },
-  "homepage": "https://github.com/sherocktong/roam-ui-fly#readme",
+  "homepage": "https://github.com/roam-agent/roam-ui-fly#readme",
   "bugs": {
-    "url": "https://github.com/sherocktong/roam-ui-fly/issues"
+    "url": "https://github.com/roam-agent/roam-ui-fly/issues"
   },
   "files": [
     "src",
