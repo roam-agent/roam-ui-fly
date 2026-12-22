@@ -1,7 +1,7 @@
 /**
  * roam-ui-fly — Roam/Pi extension.
  *
- * Registers the `prototype` tool: builds HTML prototypes, slide decks, and
+ * Registers the `ui-fly` tool: builds HTML prototypes, slide decks, and
  * narrated HTML videos with locally synthesized TTS audio (macOS `say`, Windows SAPI).
  * All chrome and narration follow the `language` parameter, which defaults
  * to the operating-system language.
@@ -104,7 +104,7 @@ const paramsSchema = Type.Object({
   mp4: Type.Optional(
     Type.Boolean({
       description:
-        "Also export an MP4 video file (video kind only; requires ffmpeg and the ui-fly CLI).",
+        "Export an MP4 video file (video kind only, default: true; requires ffmpeg). Pass false to build the interactive HTML film without an MP4.",
     }),
   ),
   pdf: Type.Optional(
@@ -128,7 +128,7 @@ const paramsSchema = Type.Object({
   width: Type.Optional(Type.Number({ description: "Stage width in px (default 1280)" })),
   height: Type.Optional(Type.Number({ description: "Stage height in px (default 800)" })),
   open: Type.Optional(
-    Type.Boolean({ description: "Additionally open the artifact in the default browser (default false). The artifact is always previewed in a ui-fly Electron window regardless." }),
+    Type.Boolean({ description: "Additionally open the artifact in the default browser (default false). Prototypes and slides are previewed in a ui-fly Electron window; videos are not — their deliverable is the MP4 file." }),
   ),
   output_dir: Type.Optional(
     Type.String({
@@ -216,10 +216,9 @@ function openInBrowser(file: string): void {
 }
 
 /**
- * Launch the built artifact in a ui-fly Electron window. ui-fly is a hard
- * runtime dependency for previewing: the artifact is always shown in its own
- * window (never left as files on disk), falling back to the default browser
- * only when the CLI is missing.
+ * Launch the built artifact in a ui-fly Electron window. Only prototypes and
+ * slides are previewed this way; videos are file-only output (the MP4) and
+ * never open a window.
  */
 async function openInElectronWindow(
   file: string,
@@ -388,9 +387,10 @@ async function execute(
   const indexHtml = join(dir, "index.html");
   await writeFile(indexHtml, html, "utf8");
 
-  // ---- optional MP4 export (video kind) ----------------------------------
+  // ---- optional MP4 export (video kind, on by default) -------------------
   let mp4: ToolDetails["mp4"] = null;
-  if (params.mp4 && params.kind === "video") {
+  const wantMp4 = params.mp4 ?? params.kind === "video";
+  if (wantMp4 && params.kind === "video") {
     if (await isFfmpegAvailable()) {
       try {
         const mp4Slides = segments.map((_, i) => ({
@@ -508,14 +508,18 @@ async function execute(
     }
   }
 
-  // Always preview the artifact in a ui-fly Electron window.
-  const electronOk = await openInElectronWindow(indexHtml, {
-    width,
-    height,
-    title: params.title,
-  });
-  if (!electronOk) {
-    warnings.push("ui-fly CLI not found — could not open the Electron preview window.");
+  // Preview: prototypes and slides open in a ui-fly Electron window; videos
+  // are file-only output (the MP4 above) and never open a window.
+  let electronOk = false;
+  if (params.kind !== "video") {
+    electronOk = await openInElectronWindow(indexHtml, {
+      width,
+      height,
+      title: params.title,
+    });
+    if (!electronOk) {
+      warnings.push("ui-fly CLI not found — could not open the Electron preview window.");
+    }
   }
   if (params.open) openInBrowser(indexHtml);
 
@@ -557,18 +561,22 @@ async function execute(
     ...(pptxLine ? [pptxLine] : []),
     ...(snapshotsLine ? [snapshotsLine] : []),
     ...warnings.map((w) => `Warning: ${w}`),
-    electronOk
-      ? "Opened in an Electron preview window (ui-fly serve)."
-      : "ui-fly unavailable — open index.html in a browser to view.",
+    params.kind === "video"
+      ? mp4
+        ? "Videos are not previewed in Electron — the MP4 file is the deliverable."
+        : "Videos are not previewed in Electron; no MP4 was produced."
+      : electronOk
+        ? "Opened in an Electron preview window (ui-fly serve)."
+        : "ui-fly unavailable — open index.html in a browser to view.",
     params.open ? "Also opened in the default browser." : "",
   ].filter(Boolean).join("\n");
 
   return { text, details };
 }
 
-const prototypeTool = defineTool({
-  name: "prototype",
-  label: "Prototype",
+const uiFlyTool = defineTool({
+  name: "ui-fly",
+  label: "UI Fly",
   description:
     "Build an HTML artifact: an interactive prototype (kind=prototype), a slide deck " +
     "(kind=slides), or a narrated HTML video that auto-advances slides while speaking " +
@@ -578,14 +586,14 @@ const prototypeTool = defineTool({
   promptSnippet:
     "Build HTML prototypes, slide decks, and narrated HTML videos with generated TTS audio, background music, and sound effects",
   promptGuidelines: [
-    "Use prototype for any HTML mockup, click-through, slide deck, or narrated video; it scaffolds the shell, navigation, audio, and language-aware chrome.",
-    "Write slide body content and narration in the language passed to prototype; when the user does not specify one, omit `language` and let it default to the system language.",
+    "Use ui-fly for any HTML mockup, click-through, slide deck, or narrated video; it scaffolds the shell, navigation, audio, and language-aware chrome.",
+    "Write slide body content and narration in the language passed to ui-fly; when the user does not specify one, omit `language` and let it default to the system language.",
     "For prototype kind pass complete `html`; for slides/video pass a `slides` array with per-slide `narration` for spoken output.",
-    "Pass `mp4: true` on video kind to additionally export a real video.mp4 (ffmpeg + ui-fly required) alongside the interactive HTML film.",
+    "Video kind exports video.mp4 by default (ffmpeg required; pass `mp4: false` to build only the interactive HTML film). Videos are never previewed in a window — the MP4 file is the deliverable.",
     "Pass `pdf: true` / `pptx: true` on slides kind to additionally export slides.pdf and/or slides.pptx (ui-fly required) alongside the interactive HTML deck.",
     "Pass `snapshots: true` on any kind to additionally save PNG captures of each slide (prototype: one capture) into a snapshots/ folder.",
     "Audio is three layers, all generated in-tool: TTS narration (`audio`), a procedural background-music loop (`music` + `music_style`: ambient|calm|upbeat|dramatic), and UI sound effects (`sound_effects`). Enable them whenever the artifact should feel alive.",
-    "Every built artifact is automatically previewed in a ui-fly Electron window (the `ui-fly` CLI must be installed); pass `open` to also show it in the default browser.",
+    "Prototypes and slides are automatically previewed in a ui-fly Electron window (the `ui-fly` CLI must be installed); videos are not — their deliverable is the MP4 file. Pass `open` to also show the HTML in the default browser.",
   ],
   parameters: paramsSchema,
 
@@ -596,5 +604,5 @@ const prototypeTool = defineTool({
 });
 
 export default function (pi: ExtensionAPI) {
-  pi.registerTool(prototypeTool);
+  pi.registerTool(uiFlyTool);
 }

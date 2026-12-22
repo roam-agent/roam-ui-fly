@@ -1,6 +1,6 @@
 # roam-ui-fly
 
-Roam/Pi package that registers a single **`prototype`** tool for the Roam (Electron) agent.
+Roam/Pi package that registers a single **`ui-fly`** tool for the Roam (Electron) agent.
 
 The tool builds self-contained HTML artifacts — interactive prototypes, slide decks, and
 narrated HTML videos — with narration audio generated locally (macOS `say`,
@@ -15,7 +15,7 @@ pi install ./roam-ui-fly           # local package (directory name)
 pi install npm:@roam-agent/roam-ui-fly
 ```
 
-## The `prototype` tool
+## The `ui-fly` tool
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -31,14 +31,16 @@ pi install npm:@roam-agent/roam-ui-fly
 | `sound_effects` | boolean (optional) | Generate UI sound effects — click / pop / chime / whoosh — wired into buttons and slide transitions (default `false`). |
 | `width` / `height` | number (optional) | Stage size (default 1280×800). |
 | `open` | boolean (optional) | Additionally open the artifact in the default browser (default `false`). |
-| `mp4` | boolean (optional) | Video kind only: also export `video.mp4` (H.264/AAC, ffmpeg + ui-fly required). |
+| `mp4` | boolean (optional) | Video kind only: export `video.mp4` (H.264/AAC, ffmpeg required; default `true`, pass `false` to skip). |
 | `pdf` | boolean (optional) | Slides kind only: also export `slides.pdf`, one page per slide (ui-fly required). |
 | `pptx` | boolean (optional) | Slides kind only: also export `slides.pptx`, one full-bleed picture per slide (ui-fly required). |
 | `snapshots` | boolean (optional) | Also save per-slide PNG captures to `snapshots/` — `slide-01.png`, … (all kinds; prototype kind captures a single `snapshot.png`). |
 
-Every built artifact is automatically previewed in a **ui-fly Electron window**
-(`ui-fly serve`), sized to the stage; `open` only adds a browser tab on top of that.
-If the `ui-fly` CLI is not installed, the build still succeeds with a warning.
+Prototypes and slide decks are automatically previewed in a **ui-fly Electron
+window** (`ui-fly serve`), sized to the stage; `open` only adds a browser tab on
+top of that. Videos are **not** previewed — their deliverable is the `video.mp4`
+file on disk. If the `ui-fly` CLI is not installed, non-video builds still
+succeed with a warning.
 
 Document/video exports capture each slide headlessly with ui-fly and assemble
 the file in pure Node (ffmpeg only for the MP4 mux — macOS `say` clips are
