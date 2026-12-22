@@ -1,0 +1,54 @@
+{
+  "name": "roam-ui-fly",
+  "version": "0.1.0",
+  "description": "Roam/Pi package: an in-agent tool that builds HTML prototypes, slide decks and narrated HTML videos with locally generated TTS audio, in any language.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "roam",
+    "electron",
+    "html",
+    "prototype",
+    "slides",
+    "video",
+    "tts",
+    "audio"
+  ],
+  "license": "MIT",
+  "author": "Bing Tong",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sherocktong/roam-ui-fly.git"
+  },
+  "homepage": "https://github.com/sherocktong/roam-ui-fly#readme",
+  "bugs": {
+    "url": "https://github.com/sherocktong/roam-ui-fly/issues"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.6.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck && node --experimental-strip-types test/smoke.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  },
+  "type": "module"
+}

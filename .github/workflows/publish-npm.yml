@@ -1,0 +1,422 @@
+name: Release
+
+# Manual release of roam-ui-fly to npm.
+#
+# Nothing here creates a git tag or a GitHub release. The commit that produced
+# the published tarball is `SOURCE_REF` (reported in the run summary and the
+# ntfy message).
+#
+# Release order:
+# 1. Optionally bump package.json on the source branch and push that commit. The
+#    target version is the requested bump, rolled forward one patch at a time
+#    while the registry still serves it, so a taken version never blocks a
+#    release. `bump: none` publishes the version package.json already declares,
+#    which is the retry path after a run that failed before publishing.
+# 2. Check: typecheck + smoke test (typecheck + smoke test) on macOS, where the
+#    `say` TTS engine exists; on other images the synthesis checks skip.
+# 3. Pack and inspect the exact npm tarball without publishing it.
+# 4. Publish that tarball to npm (OIDC trusted publishing, or NPM_TOKEN).
+# 5. Post a summary to ntfy.
+#
+# No npm token is required: `publish-release` authenticates with npm Trusted
+# Publishing (OIDC, `id-token: write`), so npmjs.com needs a trusted publisher
+# entry for this workflow — GitHub Actions, organization sherocktong (or the
+# repo's owner), repository roam-ui-fly, workflow filename publish-npm.yml,
+# environment `npm-publish`, with `npm publish` allowed.
+#
+# Required repository secrets/configuration:
+# - NTFY_TOPIC: ntfy topic to notify on success or failure (optional `NTFY_SERVER`
+#   repository variable overrides the https://ntfy.sh default).
+# - RELEASE_PUSH_TOKEN (optional): PAT used only to push the version bump, for a
+#   protected default branch that rejects GITHUB_TOKEN pushes.
+# A repository secret NPM_TOKEN overrides OIDC: the publish step then writes a
+# ${NODE_AUTH_TOKEN} line into ~/.npmrc and skips the OIDC path.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Semver bump applied to package.json; none publishes the declared version"
+        type: choice
+        options: [patch, minor, major, none]
+        default: patch
+      source_ref:
+        description: "Branch to bump and release from; defaults to the default branch"
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  bump-version:
+    name: Bump version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+      mode: ${{ steps.version.outputs.mode }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_ref || github.event.repository.default_branch }}
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PUSH_TOKEN || github.token }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Compute next version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+          BRANCH: ${{ inputs.source_ref || github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          write() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+
+          PACKAGE_NAME="$(node -p 'require("./package.json").name')"
+          [ "$PACKAGE_NAME" = "roam-ui-fly" ] || { echo "::error::unexpected package name $PACKAGE_NAME"; exit 1; }
+
+          # The registry is the source of truth for whether a version is taken: a
+          # published version can never be reused, so roll the patch field forward
+          # one at a time until it is free (0.1.4 taken -> 0.1.5).
+          registry_state() {
+            # 0 = published, 1 = free, 2 = could not tell.
+            local error_file="${RUNNER_TEMP:-/tmp}/npm-view-error.log"
+            if npm view "$1" version --prefer-online >/dev/null 2>"$error_file"; then
+              return 0
+            fi
+            if grep -qE 'E404|404 Not Found' "$error_file"; then
+              return 1
+            fi
+            cat "$error_file" >&2
+            return 2
+          }
+          state_of() {
+            # Sets STATE; exits when the registry cannot be read.
+            local state=0
+            registry_state "${PACKAGE_NAME}@$1" || state=$?
+            case "$state" in
+              0) STATE=published ;;
+              1) STATE=free ;;
+              *)
+                echo "::error::could not confirm whether ${PACKAGE_NAME}@$1 is published; refusing to guess."
+                exit 1
+                ;;
+            esac
+          }
+
+          CURRENT="$(node -p 'require("./package.json").version')"
+
+          if [ "$BUMP" = "none" ]; then
+            state_of "$CURRENT"
+            if [ "$STATE" = "published" ]; then
+              echo "::error::${PACKAGE_NAME}@${CURRENT} is already published; pick a bump instead of none."
+              exit 1
+            fi
+            write mode existing
+            write version "$CURRENT"
+            write sha "$(git rev-parse HEAD)"
+            echo "publishing the declared version $CURRENT"
+            exit 0
+          fi
+
+          if printf '%s' "$BRANCH" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::source_ref $BRANCH is a commit; bumping needs a branch to push to."
+            exit 1
+          fi
+
+          npm version "$BUMP" --no-git-tag-version --no-audit --no-fund >/dev/null
+          NEXT="$(node -p 'require("./package.json").version')"
+          if [ "$CURRENT" = "$NEXT" ]; then
+            echo "::error::npm version $BUMP left the version at $CURRENT."
+            exit 1
+          fi
+
+          ATTEMPT=0
+          while :; do
+            ATTEMPT=$((ATTEMPT + 1))
+            if [ "$ATTEMPT" -gt 25 ]; then
+              echo "::error::${PACKAGE_NAME}@${NEXT} stayed taken through 25 patch bumps."
+              exit 1
+            fi
+            state_of "$NEXT"
+            if [ "$STATE" = "free" ]; then
+              break
+            fi
+            echo "${PACKAGE_NAME}@${NEXT} is already published; bumping the patch field."
+            npm version patch --no-git-tag-version --no-audit --no-fund >/dev/null
+            ROLLED="$(node -p 'require("./package.json").version')"
+            if [ "$ROLLED" = "$NEXT" ]; then
+              echo "::error::npm version patch left the version at $NEXT."
+              exit 1
+            fi
+            NEXT="$ROLLED"
+          done
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json
+          git commit -m "chore(release): v${NEXT}"
+          git push origin "HEAD:${BRANCH}"
+
+          write mode bump
+          write version "$NEXT"
+          write sha "$(git rev-parse HEAD)"
+          echo "bumped $CURRENT -> $NEXT and pushed it to $BRANCH"
+
+  validate-release:
+    name: Check and pack
+    # macOS, because the smoke test exercises the real `say` TTS engine; on
+    # hosts without one the synthesis checks skip rather than fail.
+    runs-on: macos-latest
+    needs: bump-version
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.bump-version.outputs.version }}
+      SOURCE_REF: ${{ needs.bump-version.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Verify package version
+        run: |
+          set -euo pipefail
+          VERSION="$VERSION" node -e 'const version = process.env.VERSION; const pkg = require("./package.json"); if (pkg.version !== version) { throw new Error(`package.json version ${pkg.version} does not match the release version ${version}`); }'
+
+      - name: Run checks
+        run: npm test
+
+      - name: Pack and inspect the npm tarball
+        run: |
+          set -euo pipefail
+          TARBALL="$(npm pack --ignore-scripts --silent)"
+          [ -f "$TARBALL" ] || { echo "::error::npm pack produced no tarball"; exit 1; }
+          echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
+
+          # The packed extension must load: pi.extensions must point at files
+          # that are actually inside the tarball, and every src module must be
+          # present. Mirrors .claude/scripts/publish-npm.sh.
+          node - "$TARBALL" <<'EOF'
+          const { execFileSync } = require("node:child_process");
+          const [tarball] = process.argv.slice(2);
+          const files = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" })
+            .split("\n").filter(Boolean);
+          const pkg = JSON.parse(execFileSync("tar", ["-xOzf", tarball, "package/package.json"], { encoding: "utf8" }));
+          const entries = pkg.pi?.extensions ?? [];
+          if (entries.length === 0) {
+            console.error("error: package.json has no pi.extensions entries");
+            process.exit(1);
+          }
+          for (const entry of entries) {
+            const rel = entry.replace(/^\.\//, "");
+            if (!files.includes(`package/${rel}`)) {
+              console.error(`error: pi.extensions entry ${entry} is missing from the tarball`);
+              process.exit(1);
+            }
+          }
+          for (const mod of ["index.ts", "templates.ts", "audio.ts", "music.ts", "locale.ts"]) {
+            if (!files.includes(`package/src/${mod}`)) {
+              console.error(`error: src/${mod} is missing from the tarball`);
+              process.exit(1);
+            }
+          }
+          console.log(`ok: ${entries.length} extension entry/entries, src modules present`);
+          EOF
+
+      - name: Verify the version is still unpublished
+        run: |
+          set -euo pipefail
+          error_file="$(mktemp)"
+          if npm view "roam-ui-fly@${VERSION}" version --prefer-online >/dev/null 2>"$error_file"; then
+            echo "::error::npm version $VERSION already exists."
+            exit 1
+          fi
+          if ! grep -qE 'E404|404 Not Found' "$error_file"; then
+            cat "$error_file" >&2
+            echo "::error::could not confirm whether roam-ui-fly@${VERSION} is published; refusing to release blind."
+            exit 1
+          fi
+
+      - name: Upload the tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-tarball-${{ env.VERSION }}
+          path: ${{ env.TARBALL }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish to npm
+    runs-on: ubuntu-latest
+    needs:
+      - bump-version
+      - validate-release
+    # Must match the environment named in the package's npmjs trusted publisher
+    # configuration; the OIDC claim npm verifies includes it.
+    environment: npm-publish
+    permissions:
+      actions: read
+      contents: read
+      # npm Trusted Publishing (OIDC), so no npm token is stored in GitHub.
+      id-token: write
+    env:
+      VERSION: ${{ needs.bump-version.outputs.version }}
+      SOURCE_REF: ${{ needs.bump-version.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      # Trusted publishing needs npm >= 11.5.1; pin it rather than trust the
+      # bundler's npm version.
+      - name: Upgrade npm
+        run: npm install --global npm@11
+
+      - name: Download the checked tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-tarball-${{ env.VERSION }}
+          path: dist
+
+      - name: Publish npm package
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          TARBALL="dist/roam-ui-fly-${VERSION}.tgz"
+          [ -f "$TARBALL" ] || { echo "::error::tarball $TARBALL missing"; ls -la dist; exit 1; }
+
+          MANIFEST_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$MANIFEST_VERSION" != "$VERSION" ]; then
+            echo "::error::package.json version $MANIFEST_VERSION does not match the release version $VERSION."
+            exit 1
+          fi
+          # Another run may have published this version while this one was queued.
+          if npm view "roam-ui-fly@${VERSION}" version --prefer-online >/dev/null 2>&1; then
+            echo "::notice::roam-ui-fly@${VERSION} is already on the registry; publishing nothing."
+            exit 0
+          fi
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+            printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$HOME/.npmrc"
+            echo "publishing roam-ui-fly@$VERSION with the NPM_TOKEN secret"
+          else
+            echo "publishing roam-ui-fly@$VERSION from $TARBALL through npm Trusted Publishing (OIDC) as ${GITHUB_WORKFLOW_REF}"
+          fi
+          # OIDC publishes are attested automatically; pass the flag anyway so the
+          # provenance requirement stays explicit.
+          npm publish "$TARBALL" --access public --provenance
+
+      - name: Confirm the registry serves this version
+        run: |
+          # The publish already succeeded; a fresh version becomes readable only
+          # after its packument propagates, so a slow index is a warning.
+          for wait in 5 10 15 20 30 30 30 45; do
+            if npm view "roam-ui-fly@$VERSION" version --prefer-online; then
+              exit 0
+            fi
+            sleep "$wait"
+          done
+          echo "::warning::roam-ui-fly@$VERSION is published but reads still return not-found; registry propagation lags."
+
+  notify:
+    name: Notify ntfy
+    # Runs after the release jobs whatever they decided, so a failed build or
+    # publish still produces a notification. Cancelled runs do not notify.
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    needs:
+      - bump-version
+      - validate-release
+      - publish-release
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.bump-version.outputs.version }}
+      SOURCE_REF: ${{ needs.bump-version.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_REF || github.sha }}
+
+      - name: Send ntfy notification
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_SERVER: ${{ vars.NTFY_SERVER || 'https://ntfy.sh' }}
+          BUMP_RESULT: ${{ needs.bump-version.result }}
+          BUMP_MODE: ${{ needs.bump-version.outputs.mode }}
+          VALIDATE_RESULT: ${{ needs.validate-release.result }}
+          PUBLISH_RESULT: ${{ needs.publish-release.result }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NTFY_TOPIC:-}" ]; then
+            echo "::notice::NTFY_TOPIC is not set; skipping the ntfy notification."
+            exit 0
+          fi
+
+          VERSION="${VERSION:-unset}"
+          LABEL="v${VERSION}"
+
+          outcome=success
+          for result in "$BUMP_RESULT" "$VALIDATE_RESULT" "$PUBLISH_RESULT"; do
+            if [ "$result" = "failure" ] || [ "$result" = "cancelled" ]; then
+              outcome=failure
+            fi
+          done
+
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          NPM_URL="https://www.npmjs.com/package/roam-ui-fly/v/${VERSION}"
+
+          if [ "$outcome" = failure ]; then
+            title="roam-ui-fly ${LABEL} failed"
+            tags=rotating_light
+            priority=high
+          else
+            title="roam-ui-fly ${LABEL} released"
+            tags=white_check_mark
+            priority=default
+          fi
+
+          body="$(printf '%s\n' \
+            "package: roam-ui-fly@${VERSION}" \
+            "commit: ${SOURCE_REF} | bump: ${BUMP_MODE}" \
+            "bump: ${BUMP_RESULT} | validate: ${VALIDATE_RESULT} | publish: ${PUBLISH_RESULT}" \
+            "npm: ${NPM_URL}" \
+            "run: ${RUN_URL}")"
+          curl --fail --silent --show-error --max-time 20 \
+            -H "Title: ${title}" \
+            -H "Tags: ${tags}" \
+            -H "Priority: ${priority}" \
+            -H "Click: ${RUN_URL}" \
+            -d "${body}" \
+            "${NTFY_SERVER%/}/${NTFY_TOPIC}"
