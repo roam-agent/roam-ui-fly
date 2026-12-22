@@ -1,0 +1,424 @@
+# Publishes @roam-agent/roam-ui-fly to npm on every push to main.
+#
+# This workflow owns npm only: it creates no tags and no GitHub release, so nothing
+# here depends on tag protection rules. The push-to-main history is the record.
+#
+# The version is decided from the registry, not from the trigger:
+# - package.json already declares a version the registry does not serve -> publish
+#   exactly that version (so a version committed by hand, or a bump left unpublished
+#   by an earlier failed run, ships as-is),
+# - that version is already published -> roll the patch field forward to the first
+#   free version, commit `chore(release): vX.Y.Z` with the lockfile update, push it
+#   to main, and publish that,
+# - the commit is already a `chore(release): vX.Y.Z` bump and its version is taken
+#   -> skip, because a release commit must never chain another bump.
+# A registry that cannot be read stops the run; only a definite 404 counts as free.
+#
+# The tarball is packed on the commit that is published, in the `verify` job, and
+# that exact tarball is uploaded and published later — the bytes checked are the
+# bytes shipped.
+#
+# No npm token is required: the publish authenticates with npm Trusted Publishing
+# (OIDC, `id-token: write`), so it needs one package setting on npmjs.com rather
+# than a secret — GitHub Actions, organization roam-agent, repository roam-ui-fly,
+# workflow filename publish-main.yml, environment `npm-publish`, with `npm publish`
+# allowed. A package can hold up to 10 trusted publishers, so `publish-npm.yml`
+# registers its own entry next to it. Provenance attestation needs a public
+# repository and is generated automatically for OIDC publishes. No credential is
+# passed to the publish step, so OIDC is the only authentication path.
+# RELEASE_PUSH_TOKEN is an optional PAT for a protected default branch that rejects
+# GITHUB_TOKEN pushes.
+#
+# The run ends with an ntfy notification (NTFY_TOPIC repository secret, optional
+# NTFY_SERVER repository variable, default https://ntfy.sh), so a publish — and a
+# failure before it — reaches the same channel `publish-npm.yml` reports to. A run
+# that decided to skip (release commit already published) notifies only on failure.
+
+name: Publish to npm
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Shared with publish-npm.yml, the manual release. Serializing both means a bump
+# this workflow pushes cannot race that release for the same version.
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Choose the version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      mode: ${{ steps.version.outputs.mode }}
+      name: ${{ steps.version.outputs.name }}
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PUSH_TOKEN || github.token }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Choose the version to publish
+        id: version
+        env:
+          BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          set -euo pipefail
+          write() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+
+          PACKAGE_NAME="$(node -p 'require("./package.json").name')"
+          [ "$PACKAGE_NAME" = "@roam-agent/roam-ui-fly" ] || { echo "::error::unexpected package name $PACKAGE_NAME"; exit 1; }
+
+          # The registry decides whether a version can be used: a published version
+          # can never be reused, so the patch field rolls forward one at a time.
+          registry_state() {
+            # 0 = published, 1 = free, 2 = could not tell.
+            local error_file="${RUNNER_TEMP:-/tmp}/npm-view-error.log"
+            if npm view "$1" version --prefer-online >/dev/null 2>"$error_file"; then
+              return 0
+            fi
+            if grep -qE 'E404|404 Not Found' "$error_file"; then
+              return 1
+            fi
+            cat "$error_file" >&2
+            return 2
+          }
+          state_of() {
+            local state=0
+            registry_state "${PACKAGE_NAME}@$1" || state=$?
+            case "$state" in
+              0) STATE=published ;;
+              1) STATE=free ;;
+              *)
+                echo "::error::could not confirm whether ${PACKAGE_NAME}@$1 is published; refusing to guess."
+                exit 1
+                ;;
+            esac
+          }
+
+          CURRENT="$(node -p 'require("./package.json").version')"
+          state_of "$CURRENT"
+          CURRENT_STATE="$STATE"
+          IS_RELEASE_COMMIT=false
+          if git log -1 --pretty=%s | grep -qE '^chore\(release\): v'; then
+            IS_RELEASE_COMMIT=true
+          fi
+          echo "package.json declares ${PACKAGE_NAME}@${CURRENT}, which the registry reports as $CURRENT_STATE"
+
+          if [ "$CURRENT_STATE" = "free" ]; then
+            write mode existing
+            write name "$PACKAGE_NAME"
+            write version "$CURRENT"
+            write sha "$(git rev-parse HEAD)"
+            echo "publishing the declared version $CURRENT"
+            exit 0
+          fi
+
+          if [ "$IS_RELEASE_COMMIT" = "true" ]; then
+            write mode skip
+            echo "::notice::${PACKAGE_NAME}@${CURRENT} is already published and HEAD is its release commit; nothing to do."
+            exit 0
+          fi
+
+          if printf '%s' "$BRANCH" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::$BRANCH is a commit; bumping needs a branch to push to."
+            exit 1
+          fi
+
+          npm version patch --no-git-tag-version --no-audit --no-fund >/dev/null
+          NEXT="$(node -p 'require("./package.json").version')"
+          ATTEMPT=0
+          while :; do
+            ATTEMPT=$((ATTEMPT + 1))
+            if [ "$ATTEMPT" -gt 25 ]; then
+              echo "::error::${PACKAGE_NAME}@${NEXT} stayed taken through 25 patch bumps."
+              exit 1
+            fi
+            state_of "$NEXT"
+            if [ "$STATE" = "free" ]; then
+              break
+            fi
+            echo "${PACKAGE_NAME}@${NEXT} is already published; bumping the patch field."
+            npm version patch --no-git-tag-version --no-audit --no-fund >/dev/null
+            ROLLED="$(node -p 'require("./package.json").version')"
+            if [ "$ROLLED" = "$NEXT" ]; then
+              echo "::error::npm version patch left the version at $NEXT."
+              exit 1
+            fi
+            NEXT="$ROLLED"
+          done
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json
+          git commit -m "chore(release): v${NEXT}"
+          git push origin "HEAD:${BRANCH}"
+
+          write mode bump
+          write name "$PACKAGE_NAME"
+          write version "$NEXT"
+          write sha "$(git rev-parse HEAD)"
+          echo "bumped $CURRENT -> $NEXT and pushed it to $BRANCH"
+
+  verify:
+    name: Verify package
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'existing' || needs.prepare.outputs.mode == 'bump'
+    # macOS, because the smoke test exercises the real `say` TTS engine; on
+    # hosts without one the synthesis checks skip rather than fail.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Check suite
+        run: npm test
+
+      - name: Build and check the tarball
+        run: |
+          set -euo pipefail
+          TARBALL="$(npm pack --ignore-scripts --silent)"
+          [ -f "$TARBALL" ] || { echo "::error::npm pack produced no tarball"; exit 1; }
+          echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
+
+          # The packed extension must load: pi.extensions must point at files
+          # that are actually inside the tarball, and every src module must be
+          # present. Mirrors .claude/scripts/publish-npm.sh.
+          node - "$TARBALL" <<'EOF'
+          const { execFileSync } = require("node:child_process");
+          const [tarball] = process.argv.slice(2);
+          const files = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" })
+            .split("\n").filter(Boolean);
+          const pkg = JSON.parse(execFileSync("tar", ["-xOzf", tarball, "package/package.json"], { encoding: "utf8" }));
+          const entries = pkg.pi?.extensions ?? [];
+          if (entries.length === 0) {
+            console.error("error: package.json has no pi.extensions entries");
+            process.exit(1);
+          }
+          for (const entry of entries) {
+            const rel = entry.replace(/^\.\//, "");
+            if (!files.includes(`package/${rel}`)) {
+              console.error(`error: pi.extensions entry ${entry} is missing from the tarball`);
+              process.exit(1);
+            }
+          }
+          for (const mod of ["index.ts", "templates.ts", "audio.ts", "music.ts", "locale.ts"]) {
+            if (!files.includes(`package/src/${mod}`)) {
+              console.error(`error: src/${mod} is missing from the tarball`);
+              process.exit(1);
+            }
+          }
+          console.log(`ok: ${entries.length} extension entry/entries, src modules present`);
+          EOF
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-tarball
+          path: ${{ env.TARBALL }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to npm
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    # Must match the environment named in the package's npmjs trusted publisher
+    # configuration; the OIDC claim npm verifies includes it.
+    environment: npm-publish
+    permissions:
+      contents: read
+      # npm Trusted Publishing (OIDC). No npm token is stored in GitHub, so the
+      # publish works with zero repository secrets.
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      # Trusted publishing needs npm >= 11.5.1 (node 22 ships npm 10).
+      - name: Upgrade npm
+        run: npm install --global npm@11
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-tarball
+
+      - name: Check trusted publishing
+        env:
+          PACKAGE: ${{ needs.prepare.outputs.name }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            echo "NPM_TOKEN is set; publishing with the token and skipping the OIDC preflight."
+            exit 0
+          fi
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "::error::this job has no OIDC grant; add 'permissions: id-token: write' to the publish job."
+            exit 1
+          fi
+          id_token="$(curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" -H "Accept: application/json" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=npm:registry.npmjs.org" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).value||"")}catch{console.log("")}})')"
+          if [ -z "$id_token" ]; then
+            echo "::error::GitHub refused to issue an OIDC token for the npm audience."
+            exit 1
+          fi
+          encoded="${PACKAGE//\//%2f}"
+          status="$(curl -sS -o "${RUNNER_TEMP}/exchange.json" -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer ${id_token}" -H "Accept: application/json" \
+            "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${encoded}")" || status="000"
+          case "$status" in
+            2*|3*) echo "npm accepted the OIDC exchange for ${PACKAGE}"; exit 0 ;;
+          esac
+          # npm answers 404 "package not found" when the package has no trusted
+          # publisher entry, which is the one setting this workflow cannot do for you.
+          echo "::error::npm refused the OIDC exchange for ${PACKAGE} (HTTP ${status}): $(head -c 300 "${RUNNER_TEMP}/exchange.json")"
+          echo "::error::add a trusted publisher at https://www.npmjs.com/package/${PACKAGE}/access — GitHub Actions, organization roam-agent, repository roam-ui-fly, workflow filename publish-main.yml, environment npm-publish, npm publish allowed."
+          exit 1
+
+      - name: Publish
+        env:
+          PACKAGE: ${{ needs.prepare.outputs.name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+            printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$HOME/.npmrc"
+            echo "publishing ${PACKAGE}@${VERSION} with the NPM_TOKEN secret"
+          else
+            echo "publishing ${PACKAGE}@${VERSION} through npm Trusted Publishing (OIDC) as ${GITHUB_WORKFLOW_REF}"
+          fi
+          # Another run may have published this version while this one was queued.
+          if npm view "${PACKAGE}@${VERSION}" version --prefer-online >/dev/null 2>&1; then
+            echo "::notice::${PACKAGE}@${VERSION} is already on the registry; publishing nothing."
+            exit 0
+          fi
+          tarballs=(*.tgz)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one tarball, found ${#tarballs[@]}"
+            exit 1
+          fi
+          # OIDC publishes get provenance automatically; --provenance keeps the
+          # token fallback path attested too.
+          npm publish "${tarballs[0]}" --access public --provenance
+
+      - name: Confirm the registry serves this version
+        env:
+          PACKAGE: ${{ needs.prepare.outputs.name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          # The publish already succeeded; a fresh version becomes readable only
+          # after its packument propagates, so a slow index is a warning.
+          # --prefer-online defeats npm's cached 404 from the check above.
+          for wait in 5 10 15 20 30 30 30 45; do
+            if npm view "${PACKAGE}@${VERSION}" version --prefer-online; then
+              exit 0
+            fi
+            sleep "$wait"
+          done
+          echo "::warning::${PACKAGE}@${VERSION} is published but reads still return not-found; registry propagation lags."
+
+  notify:
+    name: Notify ntfy
+    # Runs after the publish jobs whatever they decided, so a failed prepare,
+    # verify, or publish still produces a notification. Cancelled runs do not.
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    needs: [prepare, verify, publish]
+    permissions:
+      contents: read
+    steps:
+      - name: Send ntfy notification
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_SERVER: ${{ vars.NTFY_SERVER || 'https://ntfy.sh' }}
+          # Resolved in `prepare` from package.json, so this job needs no
+          # checkout to name the package it is reporting on.
+          PACKAGE: ${{ needs.prepare.outputs.name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          MODE: ${{ needs.prepare.outputs.mode }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NTFY_TOPIC:-}" ]; then
+            echo "::notice::NTFY_TOPIC is not set; skipping the ntfy notification."
+            exit 0
+          fi
+
+          PACKAGE="${PACKAGE:-${GITHUB_REPOSITORY:-unknown}}"
+          VERSION="${VERSION:-unset}"
+          MODE="${MODE:-unknown}"
+          # A skipped or failed-early run never resolved a version to report.
+          if [ "$VERSION" = "unset" ]; then LABEL=""; else LABEL="v${VERSION} "; fi
+
+          outcome=success
+          for result in "$PREPARE_RESULT" "$VERIFY_RESULT" "$PUBLISH_RESULT"; do
+            case "$result" in
+              failure|cancelled) outcome=failure ;;
+            esac
+          done
+
+          # A release commit pushed by publish-npm.yml wakes this workflow, which
+          # then finds the version already published and publishes nothing. The
+          # other workflow notifies for that publish; stay quiet unless this run
+          # actually broke.
+          if [ "$MODE" = "skip" ] && [ "$outcome" = "success" ]; then
+            echo "::notice::nothing to publish (${PACKAGE}@${VERSION} already on the registry); skipping the ntfy notification."
+            exit 0
+          fi
+
+          RUN_URL="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-0}"
+          NPM_URL="https://www.npmjs.com/package/${PACKAGE}/v/${VERSION}"
+
+          if [ "$outcome" = failure ]; then
+            title="${PACKAGE} ${LABEL}publish failed"
+            tags=rotating_light
+            priority=high
+          else
+            title="${PACKAGE} ${LABEL}published"
+            tags=white_check_mark
+            priority=default
+          fi
+
+          body="$(printf '%s\n' \
+            "package: ${PACKAGE}@${VERSION}" \
+            "commit: ${SHA:-unset} | mode: ${MODE}" \
+            "prepare: ${PREPARE_RESULT} | verify: ${VERIFY_RESULT} | publish: ${PUBLISH_RESULT}" \
+            "npm: ${NPM_URL}" \
+            "run: ${RUN_URL}")"
+          curl --fail --silent --show-error --max-time 20 \
+            -H "Title: ${title}" \
+            -H "Tags: ${tags}" \
+            -H "Priority: ${priority}" \
+            -H "Click: ${RUN_URL}" \
+            -d "${body}" \
+            "${NTFY_SERVER%/}/${NTFY_TOPIC}"

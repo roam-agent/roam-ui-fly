@@ -18,6 +18,11 @@ name: Release
 # 4. Publish that tarball to npm (OIDC trusted publishing, or NPM_TOKEN).
 # 5. Post a summary to ntfy.
 #
+# Pushing to main also publishes npm, through `.github/workflows/publish-main.yml`.
+# Both workflows share one concurrency group, so a bump pushed here never races
+# that publisher; the queued push-to-main run finds this version already
+# published and skips.
+#
 # No npm token is required: `publish-release` authenticates with npm Trusted
 # Publishing (OIDC, `id-token: write`), so npmjs.com needs a trusted publisher
 # entry for this workflow — GitHub Actions, organization sherocktong (or the
