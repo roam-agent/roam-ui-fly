@@ -35,6 +35,10 @@ import {
   type MusicStyle,
   type SfxSet,
 } from "./music.ts";
+import { exportMp4, isFfmpegAvailable } from "./mp4.ts";
+import { renderSlideFrames } from "./frames.ts";
+import { buildPdf } from "./pdf.ts";
+import { buildPptx } from "./pptx.ts";
 
 const slideSchema = Type.Object({
   title: Type.Optional(Type.String({ description: "Slide heading" })),
@@ -97,10 +101,28 @@ const paramsSchema = Type.Object({
         "Generate UI sound effects (clicks, whooshes, chimes) wired into navigation (default: false).",
     }),
   ),
+  mp4: Type.Optional(
+    Type.Boolean({
+      description:
+        "Also export an MP4 video file (video kind only; requires ffmpeg and the ui-fly CLI).",
+    }),
+  ),
+  pdf: Type.Optional(
+    Type.Boolean({
+      description:
+        "Also export a PDF slide deck (slides kind only; requires the ui-fly CLI).",
+    }),
+  ),
+  pptx: Type.Optional(
+    Type.Boolean({
+      description:
+        "Also export a PowerPoint file (slides kind only; requires the ui-fly CLI).",
+    }),
+  ),
   width: Type.Optional(Type.Number({ description: "Stage width in px (default 1280)" })),
   height: Type.Optional(Type.Number({ description: "Stage height in px (default 800)" })),
   open: Type.Optional(
-    Type.Boolean({ description: "Open the artifact in the default browser (default false)" }),
+    Type.Boolean({ description: "Additionally open the artifact in the default browser (default false). The artifact is always previewed in a ui-fly Electron window regardless." }),
   ),
   output_dir: Type.Optional(
     Type.String({
@@ -122,6 +144,9 @@ interface ToolDetails {
   audio: Array<{ file: string; duration: number }>;
   music: { file: string; duration: number; style: MusicStyle } | null;
   soundEffects: SfxSet | null;
+  mp4: { file: string; seconds: number } | null;
+  pdf: { file: string; pages: number } | null;
+  pptx: { file: string; slides: number } | null;
   warnings: string[];
 }
 
@@ -181,6 +206,44 @@ function openInBrowser(file: string): void {
         });
   child.on("error", () => {});
   child.unref();
+}
+
+/**
+ * Launch the built artifact in a ui-fly Electron window. ui-fly is a hard
+ * runtime dependency for previewing: the artifact is always shown in its own
+ * window (never left as files on disk), falling back to the default browser
+ * only when the CLI is missing.
+ */
+async function openInElectronWindow(
+  file: string,
+  opts: { width: number; height: number; title: string },
+): Promise<boolean> {
+  const bin = process.platform === "win32" ? "ui-fly.cmd" : "ui-fly";
+  const args = [
+    "serve",
+    file,
+    "--width",
+    String(opts.width),
+    "--height",
+    String(opts.height),
+    "--title",
+    opts.title,
+    "--quiet",
+  ];
+  return new Promise((resolvePromise) => {
+    const child = spawn(bin, args, { detached: true, stdio: "ignore" });
+    const fail = (err: Error) => {
+      child.removeListener("spawn", onSpawn);
+      resolvePromise(false);
+    };
+    const onSpawn = () => {
+      child.removeListener("error", fail);
+      resolvePromise(true);
+    };
+    child.once("error", fail);
+    child.once("spawn", onSpawn);
+    child.unref();
+  });
 }
 
 interface ToolUpdate {
@@ -318,6 +381,93 @@ async function execute(
   const indexHtml = join(dir, "index.html");
   await writeFile(indexHtml, html, "utf8");
 
+  // ---- optional MP4 export (video kind) ----------------------------------
+  let mp4: ToolDetails["mp4"] = null;
+  if (params.mp4 && params.kind === "video") {
+    if (await isFfmpegAvailable()) {
+      try {
+        const mp4Slides = segments.map((_, i) => ({
+          audioFile: clipForIndex[i] ? join(dir, clipForIndex[i]) : null,
+          audioDuration: durations[i] ?? 0,
+        }));
+        const result = await exportMp4({
+          dir,
+          videoHtml: html,
+          slides: mp4Slides,
+          musicFile: extras.music ? join(dir, extras.music) : null,
+          width,
+          height,
+          outFile: join(dir, "video.mp4"),
+          signal,
+          onProgress: (message) =>
+            onUpdate?.({ content: [{ type: "text", text: message }], details: undefined }),
+        });
+        mp4 = { file: result.file, seconds: result.seconds };
+      } catch (err) {
+        warnings.push(`MP4 export failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      warnings.push("MP4 export skipped: ffmpeg not found on PATH.");
+    }
+  }
+
+  // ---- optional PDF / PPTX export (slides kind) --------------------------
+  let pdf: ToolDetails["pdf"] = null;
+  let pptx: ToolDetails["pptx"] = null;
+  if ((params.pdf || params.pptx) && params.kind !== "slides") {
+    warnings.push("PDF/PPTX export applies to the slides kind only — ignored.");
+  }
+  if ((params.pdf || params.pptx) && params.kind === "slides") {
+    if (params.slides && params.slides.length > 0) {
+      try {
+        const frames = await renderSlideFrames({
+          dir,
+          html,
+          count: slideCount,
+          width,
+          height,
+          format: "jpg",
+          signal,
+          onProgress: (message) =>
+            onUpdate?.({ content: [{ type: "text", text: message }], details: undefined }),
+        });
+        try {
+          if (params.pdf) {
+            const result = await buildPdf({
+              images: frames.files,
+              outFile: join(dir, "slides.pdf"),
+              title: params.title,
+            });
+            pdf = { file: result.file, pages: result.pages };
+          }
+          if (params.pptx) {
+            const result = await buildPptx({
+              images: frames.files,
+              outFile: join(dir, "slides.pptx"),
+              title: params.title,
+            });
+            pptx = { file: result.file, slides: result.slides };
+          }
+        } finally {
+          await frames.cleanup();
+        }
+      } catch (err) {
+        warnings.push(`PDF/PPTX export failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      warnings.push("PDF/PPTX export needs individually generated slides — skipped for a caller-supplied deck document.");
+    }
+  }
+
+  // Always preview the artifact in a ui-fly Electron window.
+  const electronOk = await openInElectronWindow(indexHtml, {
+    width,
+    height,
+    title: params.title,
+  });
+  if (!electronOk) {
+    warnings.push("ui-fly CLI not found — could not open the Electron preview window.");
+  }
   if (params.open) openInBrowser(indexHtml);
 
   const details: ToolDetails = {
@@ -331,6 +481,9 @@ async function execute(
     audio: clipMeta,
     music,
     soundEffects: sfx,
+    mp4,
+    pdf,
+    pptx,
     warnings,
   };
 
@@ -342,12 +495,21 @@ async function execute(
         : "audio disabled";
   const musicLine = music ? `background music: ${music.style}, ${music.duration}s loop` : "no music";
   const sfxLine = sfx ? "sound effects: click, pop, chime, whoosh" : "no sound effects";
+  const mp4Line = mp4 ? `MP4: ${mp4.file} (${mp4.seconds}s)` : null;
+  const pdfLine = pdf ? `PDF: ${pdf.file} (${pdf.pages} pages)` : null;
+  const pptxLine = pptx ? `PPTX: ${pptx.file} (${pptx.slides} slides)` : null;
   const text = [
     `Built ${params.kind} "${params.title}" → ${indexHtml}`,
     `language: ${language}; ${slideCount} slide(s); ${audioLine}; ${musicLine}; ${sfxLine}.`,
+    ...(mp4Line ? [mp4Line] : []),
+    ...(pdfLine ? [pdfLine] : []),
+    ...(pptxLine ? [pptxLine] : []),
     ...warnings.map((w) => `Warning: ${w}`),
-    params.open ? "Opened in browser." : "Open index.html in a browser to view.",
-  ].join("\n");
+    electronOk
+      ? "Opened in an Electron preview window (ui-fly serve)."
+      : "ui-fly unavailable — open index.html in a browser to view.",
+    params.open ? "Also opened in the default browser." : "",
+  ].filter(Boolean).join("\n");
 
   return { text, details };
 }
@@ -367,7 +529,10 @@ const prototypeTool = defineTool({
     "Use prototype for any HTML mockup, click-through, slide deck, or narrated video; it scaffolds the shell, navigation, audio, and language-aware chrome.",
     "Write slide body content and narration in the language passed to prototype; when the user does not specify one, omit `language` and let it default to the system language.",
     "For prototype kind pass complete `html`; for slides/video pass a `slides` array with per-slide `narration` for spoken output.",
+    "Pass `mp4: true` on video kind to additionally export a real video.mp4 (ffmpeg + ui-fly required) alongside the interactive HTML film.",
+    "Pass `pdf: true` / `pptx: true` on slides kind to additionally export slides.pdf and/or slides.pptx (ui-fly required) alongside the interactive HTML deck.",
     "Audio is three layers, all generated in-tool: TTS narration (`audio`), a procedural background-music loop (`music` + `music_style`: ambient|calm|upbeat|dramatic), and UI sound effects (`sound_effects`). Enable them whenever the artifact should feel alive.",
+    "Every built artifact is automatically previewed in a ui-fly Electron window (the `ui-fly` CLI must be installed); pass `open` to also show it in the default browser.",
   ],
   parameters: paramsSchema,
 

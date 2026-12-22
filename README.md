@@ -30,7 +30,18 @@ pi install npm:@roam-agent/roam-ui-fly
 | `music_style` | `"ambient" \| "calm" \| "upbeat" \| "dramatic"` (optional) | Music style; also implies `music` (default `ambient`). |
 | `sound_effects` | boolean (optional) | Generate UI sound effects — click / pop / chime / whoosh — wired into buttons and slide transitions (default `false`). |
 | `width` / `height` | number (optional) | Stage size (default 1280×800). |
-| `open` | boolean (optional) | Open the artifact in the default browser when done (default `false`). |
+| `open` | boolean (optional) | Additionally open the artifact in the default browser (default `false`). |
+| `mp4` | boolean (optional) | Video kind only: also export `video.mp4` (H.264/AAC, ffmpeg + ui-fly required). |
+| `pdf` | boolean (optional) | Slides kind only: also export `slides.pdf`, one page per slide (ui-fly required). |
+| `pptx` | boolean (optional) | Slides kind only: also export `slides.pptx`, one full-bleed picture per slide (ui-fly required). |
+
+Every built artifact is automatically previewed in a **ui-fly Electron window**
+(`ui-fly serve`), sized to the stage; `open` only adds a browser tab on top of that.
+If the `ui-fly` CLI is not installed, the build still succeeds with a warning.
+
+Document/video exports capture each slide headlessly with ui-fly and assemble
+the file in pure Node (ffmpeg only for the MP4 mux — macOS `say` clips are
+transcoded to WAV first; the PDF and PPTX writers are dependency-free).
 | `output_dir` | string (optional) | Base directory, relative to the session cwd (default `prototypes`). |
 
 ### Behavior

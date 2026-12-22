@@ -220,6 +220,9 @@ export function buildSlides(
     -webkit-background-clip: text; background-clip: text; color: transparent;
   }
   @keyframes uf-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  /* Static render mode (headless screenshot capture): no motion, no chrome. */
+  body.uf-render .uf-slide.active { animation: none; }
+  body.uf-render .uf-bar, body.uf-render .uf-hint { display: none !important; }
   .uf-slide :is(h1, h2, h3) { color: var(--fg); margin: 0.6em 0 0.4em; }
   .uf-slide p, .uf-slide li { color: #c7cdd9; font-size: 20px; line-height: 1.65; }
   .uf-slide ul, .uf-slide ol { padding-left: 1.3em; margin: 0.4em 0; }
@@ -277,6 +280,14 @@ var SLIDES = ${jsJson(data)};
 var strings = ${jsJson({ listen: s.listen })};
 var index = 0;
 
+// Static render mode: a build-time-injected slide index (window.__UF_RENDER_SLIDE__)
+// shows exactly that slide with no chrome, so a headless screenshot can capture it.
+var RENDER_SLIDE = (function () {
+  if (typeof window.__UF_RENDER_SLIDE__ === "number") return window.__UF_RENDER_SLIDE__;
+  var m = /[?&]uf-render=(\\d+)/.exec(location.search);
+  return m ? parseInt(m[1], 10) : null;
+})();
+
 var deck = document.getElementById("deck");
 SLIDES.forEach(function (sl, i) {
   var el = document.createElement("section");
@@ -327,6 +338,10 @@ document.addEventListener("keydown", function (e) {
 
 var start = parseInt(new URLSearchParams(location.search).get("s") || "1", 10) - 1;
 show(isNaN(start) ? 0 : start);
+if (RENDER_SLIDE !== null) {
+  document.body.classList.add("uf-render");
+  show(Math.max(0, Math.min(SLIDES.length - 1, RENDER_SLIDE)));
+}
 </script>
 </body>
 </html>`;
@@ -369,6 +384,9 @@ export function buildVideo(
     -webkit-background-clip: text; background-clip: text; color: transparent;
   }
   @keyframes uf-in { from { opacity: 0; transform: scale(0.985); } to { opacity: 1; transform: none; } }
+  /* Static render mode (headless screenshot capture): no motion, no chrome. */
+  body.uf-render .uf-slide.active { animation: none; }
+  body.uf-render .uf-overlay, body.uf-render .uf-controls { display: none !important; }
   .uf-slide :is(h1, h2, h3) { color: var(--fg); margin: 0.6em 0 0.4em; }
   .uf-slide p, .uf-slide li { color: #c7cdd9; font-size: 21px; line-height: 1.65; }
   .uf-slide ul, .uf-slide ol { padding-left: 1.3em; margin: 0.4em 0; }
@@ -432,6 +450,15 @@ ${musicJs(extras.music, 0.22)}
 var SLIDES = ${jsJson(data)};
 var strings = ${jsJson({ play: s.play, pause: s.pause, replay: s.replay, playHint: s.playHint })};
 var index = 0, playing = false, currentSrc = null;
+
+// Static render mode: a build-time-injected index (window.__UF_RENDER_SLIDE__)
+// or a ?uf-render=N query param shows exactly that slide with no chrome, so a
+// headless screenshot can capture one film frame.
+var RENDER_SLIDE = (function () {
+  if (typeof window.__UF_RENDER_SLIDE__ === "number") return window.__UF_RENDER_SLIDE__;
+  var m = /[?&]uf-render=(\\d+)/.exec(location.search);
+  return m ? parseInt(m[1], 10) : null;
+})();
 
 var film = document.getElementById("film");
 SLIDES.forEach(function (sl) {
@@ -509,6 +536,13 @@ document.addEventListener("keydown", function (e) {
 });
 
 render(0);
+if (RENDER_SLIDE !== null) {
+  document.body.classList.add("uf-render");
+  overlay.hidden = true;
+  controls.hidden = true;
+  playing = false;
+  render(Math.max(0, Math.min(SLIDES.length - 1, RENDER_SLIDE)));
+}
 </script>
 </body>
 </html>`;
