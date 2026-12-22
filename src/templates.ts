@@ -292,9 +292,11 @@ var deck = document.getElementById("deck");
 SLIDES.forEach(function (sl, i) {
   var el = document.createElement("section");
   el.className = "uf-slide";
-  var title = sl.title ? '<h1 class="slide-title"></h1>' : "";
-  el.innerHTML = title + sl.html;
-  if (sl.title) el.querySelector(".slide-title").textContent = sl.title;
+  // Skip the injected title when the body already carries its own heading —
+  // otherwise the slide renders the title twice.
+  var hasHeading = /<h[1-3][\s>]/i.test(sl.html);
+  el.innerHTML = sl.title && !hasHeading ? '<h1 class="slide-title"></h1>' + sl.html : sl.html;
+  if (sl.title && !hasHeading) el.querySelector(".slide-title").textContent = sl.title;
   deck.appendChild(el);
 });
 
@@ -464,9 +466,11 @@ var film = document.getElementById("film");
 SLIDES.forEach(function (sl) {
   var el = document.createElement("section");
   el.className = "uf-slide";
-  var title = sl.title ? '<h1 class="slide-title"></h1>' : "";
-  el.innerHTML = title + sl.html;
-  if (sl.title) el.querySelector(".slide-title").textContent = sl.title;
+  // Skip the injected title when the body already carries its own heading —
+  // otherwise the slide renders the title twice.
+  var hasHeading = /<h[1-3][\s>]/i.test(sl.html);
+  el.innerHTML = sl.title && !hasHeading ? '<h1 class="slide-title"></h1>' + sl.html : sl.html;
+  if (sl.title && !hasHeading) el.querySelector(".slide-title").textContent = sl.title;
   film.appendChild(el);
 });
 var slides = Array.prototype.slice.call(film.children);
@@ -480,6 +484,8 @@ var toggleBtn = document.getElementById("uf-toggle");
 var counter = document.getElementById("uf-counter");
 var progress = document.getElementById("uf-progress");
 var audio = document.getElementById("uf-audio");
+var slideTimer = null, slideToken = 0;
+function clearSlideTimer() { if (slideTimer) { clearTimeout(slideTimer); slideTimer = null; } }
 
 function render(i) {
   var changed = i !== index;
@@ -491,20 +497,30 @@ function render(i) {
   if (changed && playing) sfx("whoosh");
 }
 function startAudio() {
+  clearSlideTimer();
   var sl = SLIDES[index];
+  var token = ++slideToken;
+  var watchdog = function (ms) {
+    slideTimer = setTimeout(function () { if (playing && token === slideToken) next(); }, ms);
+  };
   if (sl.audio) {
     if (currentSrc !== sl.audio) { audio.src = sl.audio; currentSrc = sl.audio; }
     musicDuck(true);
+    // Watchdog: if playback is blocked or the clip errors, still advance on
+    // the known duration so the film never freezes on one slide.
+    watchdog(Math.max((sl.duration || 4) + 1.5, 2) * 1000);
     audio.play().catch(function () {});
   } else {
     musicDuck(false);
     // No narration: time-box the slide.
-    setTimeout(function () { if (playing) next(); }, 4000);
+    watchdog(4000);
   }
 }
 function next() { if (index < SLIDES.length - 1) { render(index + 1); startAudio(); } else { stop(); } }
 function stop() {
   playing = false;
+  slideToken++;
+  clearSlideTimer();
   audio.pause();
   musicDuck(false);
   sfx("chime");
@@ -522,7 +538,7 @@ function play() {
   render(index);
   startAudio();
 }
-function toggle() { if (playing) { playing = false; audio.pause(); musicDuck(false); render(index); } else { playing = true; render(index); startAudio(); } }
+function toggle() { if (playing) { playing = false; slideToken++; clearSlideTimer(); audio.pause(); musicDuck(false); render(index); } else { playing = true; render(index); startAudio(); } }
 
 overlay.addEventListener("click", function () { sfx("click"); index = 0; play(); });
 replayBtn.textContent = strings.replay;
