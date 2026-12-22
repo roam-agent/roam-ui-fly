@@ -34,6 +34,7 @@ pi install npm:@roam-agent/roam-ui-fly
 | `mp4` | boolean (optional) | Video kind only: also export `video.mp4` (H.264/AAC, ffmpeg + ui-fly required). |
 | `pdf` | boolean (optional) | Slides kind only: also export `slides.pdf`, one page per slide (ui-fly required). |
 | `pptx` | boolean (optional) | Slides kind only: also export `slides.pptx`, one full-bleed picture per slide (ui-fly required). |
+| `snapshots` | boolean (optional) | Also save per-slide PNG captures to `snapshots/` — `slide-01.png`, … (all kinds; prototype kind captures a single `snapshot.png`). |
 
 Every built artifact is automatically previewed in a **ui-fly Electron window**
 (`ui-fly serve`), sized to the stage; `open` only adds a browser tab on top of that.

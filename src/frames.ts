@@ -66,10 +66,11 @@ export interface RenderedFrames {
 export async function renderSlideFrames(opts: FrameRenderOptions): Promise<RenderedFrames> {
   const { dir, html, count, width, height, format } = opts;
   if (count <= 0) throw new Error("no slides to render");
-  if (!html.includes(RENDER_ANCHOR)) {
-    throw new Error("document is missing the render-mode anchor");
-  }
   const progress = opts.onProgress ?? (() => {});
+  // Decks/video templates carry the anchor and get one render file per slide;
+  // documents without it (e.g. a prototype page) are captured as-is, so a
+  // single-frame capture still works on any HTML.
+  const anchored = html.includes(RENDER_ANCHOR);
 
   const renderDir = join(dir, ".render");
   const shotsDir = join(renderDir, "frames");
@@ -85,7 +86,9 @@ export async function renderSlideFrames(opts: FrameRenderOptions): Promise<Rende
       renderFiles.push(renderFile);
       await writeFile(
         renderFile,
-        html.replace(RENDER_ANCHOR, `window.__UF_RENDER_SLIDE__ = ${i};\n${RENDER_ANCHOR}`),
+        anchored
+          ? html.replace(RENDER_ANCHOR, `window.__UF_RENDER_SLIDE__ = ${i};\n${RENDER_ANCHOR}`)
+          : html,
         "utf8",
       );
       const img = join(shotsDir, `slide-${String(i + 1).padStart(2, "0")}.${format}`);

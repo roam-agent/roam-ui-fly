@@ -11,7 +11,7 @@ import { Type, type Static } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
@@ -119,6 +119,12 @@ const paramsSchema = Type.Object({
         "Also export a PowerPoint file (slides kind only; requires the ui-fly CLI).",
     }),
   ),
+  snapshots: Type.Optional(
+    Type.Boolean({
+      description:
+        "Also save per-slide PNG captures to a snapshots/ folder (all kinds; requires the ui-fly CLI).",
+    }),
+  ),
   width: Type.Optional(Type.Number({ description: "Stage width in px (default 1280)" })),
   height: Type.Optional(Type.Number({ description: "Stage height in px (default 800)" })),
   open: Type.Optional(
@@ -147,6 +153,7 @@ interface ToolDetails {
   mp4: { file: string; seconds: number } | null;
   pdf: { file: string; pages: number } | null;
   pptx: { file: string; slides: number } | null;
+  snapshots: { dir: string; files: string[] } | null;
   warnings: string[];
 }
 
@@ -459,6 +466,48 @@ async function execute(
     }
   }
 
+  // ---- optional snapshot captures (all kinds) ----------------------------
+  let snapshots: ToolDetails["snapshots"] = null;
+  if (params.snapshots) {
+    const snapshotCount = params.kind === "prototype" ? 1 : (params.slides?.length ?? 0);
+    if (snapshotCount === 0) {
+      warnings.push("Snapshot capture needs individually generated slides — skipped for a caller-supplied deck document.");
+    } else {
+      try {
+        const frames = await renderSlideFrames({
+          dir,
+          html,
+          count: snapshotCount,
+          width,
+          height,
+          format: "png",
+          signal,
+          onProgress: (message) =>
+            onUpdate?.({ content: [{ type: "text", text: message }], details: undefined }),
+        });
+        try {
+          const snapDir = join(dir, "snapshots");
+          await mkdir(snapDir, { recursive: true });
+          const files: string[] = [];
+          for (let i = 0; i < frames.files.length; i++) {
+            const name =
+              params.kind === "prototype"
+                ? "snapshot.png"
+                : `slide-${String(i + 1).padStart(2, "0")}.png`;
+            const dest = join(snapDir, name);
+            await rename(frames.files[i], dest);
+            files.push(dest);
+          }
+          snapshots = { dir: snapDir, files };
+        } finally {
+          await frames.cleanup();
+        }
+      } catch (err) {
+        warnings.push(`Snapshot capture failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
   // Always preview the artifact in a ui-fly Electron window.
   const electronOk = await openInElectronWindow(indexHtml, {
     width,
@@ -484,6 +533,7 @@ async function execute(
     mp4,
     pdf,
     pptx,
+    snapshots,
     warnings,
   };
 
@@ -498,12 +548,14 @@ async function execute(
   const mp4Line = mp4 ? `MP4: ${mp4.file} (${mp4.seconds}s)` : null;
   const pdfLine = pdf ? `PDF: ${pdf.file} (${pdf.pages} pages)` : null;
   const pptxLine = pptx ? `PPTX: ${pptx.file} (${pptx.slides} slides)` : null;
+  const snapshotsLine = snapshots ? `Snapshots: ${snapshots.dir} (${snapshots.files.length} capture(s))` : null;
   const text = [
     `Built ${params.kind} "${params.title}" → ${indexHtml}`,
     `language: ${language}; ${slideCount} slide(s); ${audioLine}; ${musicLine}; ${sfxLine}.`,
     ...(mp4Line ? [mp4Line] : []),
     ...(pdfLine ? [pdfLine] : []),
     ...(pptxLine ? [pptxLine] : []),
+    ...(snapshotsLine ? [snapshotsLine] : []),
     ...warnings.map((w) => `Warning: ${w}`),
     electronOk
       ? "Opened in an Electron preview window (ui-fly serve)."
@@ -531,6 +583,7 @@ const prototypeTool = defineTool({
     "For prototype kind pass complete `html`; for slides/video pass a `slides` array with per-slide `narration` for spoken output.",
     "Pass `mp4: true` on video kind to additionally export a real video.mp4 (ffmpeg + ui-fly required) alongside the interactive HTML film.",
     "Pass `pdf: true` / `pptx: true` on slides kind to additionally export slides.pdf and/or slides.pptx (ui-fly required) alongside the interactive HTML deck.",
+    "Pass `snapshots: true` on any kind to additionally save PNG captures of each slide (prototype: one capture) into a snapshots/ folder.",
     "Audio is three layers, all generated in-tool: TTS narration (`audio`), a procedural background-music loop (`music` + `music_style`: ambient|calm|upbeat|dramatic), and UI sound effects (`sound_effects`). Enable them whenever the artifact should feel alive.",
     "Every built artifact is automatically previewed in a ui-fly Electron window (the `ui-fly` CLI must be installed); pass `open` to also show it in the default browser.",
   ],
