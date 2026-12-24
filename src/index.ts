@@ -9,7 +9,9 @@
 
 import { Type, type Static } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+// Tool registration goes through the Roam SDK, which re-exports the upstream
+// agent SDK (defineTool, ExtensionAPI, …) with the Roam override layer.
+import { defineTool, type ExtensionAPI } from "@roam-agent/roam-sdk";
 
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
